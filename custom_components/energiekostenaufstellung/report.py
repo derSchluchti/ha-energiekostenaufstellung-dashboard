@@ -175,29 +175,58 @@ async def async_build_report(
     def proj(res: CostResult) -> dict[str, float] | None:
         return _cost_dict(res.scaled(factor)) if factor else None
 
-    device_rows = []
     device_costs: dict[str, CostResult] = {}
     for dev in active:
+        device_costs[dev.stat_id] = variable_cost(hourly.get(dev.stat_id, []), tariff, tz)
+
+    # Hierarchie über included_in_stat (nur zwischen aktiven Geräten):
+    # Unterzähler stecken im Obereintrag und dürfen nicht doppelt zählen.
+    active_ids = set(device_costs)
+    parent_of = {
+        d.stat_id: d.included_in_stat
+        for d in active
+        if d.included_in_stat in active_ids and d.included_in_stat != d.stat_id
+    }
+    children_of: dict[str, list[str]] = defaultdict(list)
+    for child, parent in parent_of.items():
+        children_of[parent].append(child)
+
+    def remainder(parent: str) -> CostResult:
+        """Teil des Obereintrags, den seine Unterzähler nicht abdecken."""
+        res = CostResult()
+        res.add(device_costs[parent])
+        for child in children_of[parent]:
+            res.add(device_costs[child], -1.0)
+        return res
+
+    device_rows = []
+    for dev in active:
         series = hourly.get(dev.stat_id, [])
-        cost = variable_cost(series, tariff, tz)
-        device_costs[dev.stat_id] = cost
-        device_rows.append(
-            {
-                **dev.as_dict(),
-                "cost": _cost_dict(cost),
-                "projection": proj(cost),
-                "data_from": series[0][0].isoformat() if series else None,
-            }
-        )
+        cost = device_costs[dev.stat_id]
+        row = {
+            **dev.as_dict(),
+            "cost": _cost_dict(cost),
+            "projection": proj(cost),
+            "data_from": series[0][0].isoformat() if series else None,
+            "parent": parent_of.get(dev.stat_id),
+            "children": children_of.get(dev.stat_id, []),
+            "remainder": None,
+            "remainder_projection": None,
+        }
+        if dev.stat_id in children_of:
+            rem = remainder(dev.stat_id)
+            if rem.kwh > 0.005:
+                row["remainder"] = _cost_dict(rem)
+                row["remainder_projection"] = proj(rem)
+        device_rows.append(row)
 
     total = variable_cost(hourly.get(grid_stat, []), tariff, tz) if grid_stat else CostResult()
 
     # Nicht erfasst: nur oberste Ebene abziehen (Unterzähler stecken im übergeordneten)
-    active_ids = set(device_costs)
     rest = CostResult()
     rest.add(total)
     for dev in active:
-        if dev.included_in_stat and dev.included_in_stat in active_ids:
+        if dev.stat_id in parent_of:
             continue
         rest.add(device_costs[dev.stat_id], -1.0)
 
@@ -243,14 +272,25 @@ async def async_build_report(
             r = CostResult()
             r.add(tot)
             for dev in active:
-                if dev.included_in_stat and dev.included_in_stat in active_ids:
+                if dev.stat_id in parent_of:
                     continue
                 r.add(dev_series[dev.stat_id][i], -1.0)
             rest_series.append(r)
+        rem_series = {}
+        for parent, children in children_of.items():
+            values = []
+            for i, pc in enumerate(dev_series[parent]):
+                r = CostResult()
+                r.add(pc)
+                for child in children:
+                    r.add(dev_series[child][i], -1.0)
+                values.append(r)
+            rem_series[parent] = _compact(values)
         series = {
             "bucket": bucket,
             "keys": [k.isoformat() for k in keys],
             "devices": {sid: _compact(v) for sid, v in dev_series.items()},
+            "remainders": rem_series,
             "total": _compact(total_series),
             "rest": _compact(rest_series),
         }

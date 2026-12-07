@@ -56,21 +56,33 @@ class PeriodCosts:
     projection_gross: float | None = None
     rest_gross: float = 0.0
     rest_kwh: float = 0.0
-    # stat_id -> {"name", "gross", "net", "kwh", "projection_gross"}
+    # stat_id -> {"name", "gross", "net", "kwh", "projection_gross", "parent", "children"}
     devices: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def device_list(self) -> list[dict[str, Any]]:
+        """Alle Geräte inkl. Obereinträgen. Unterzähler tragen „teil_von“,
+        Obereinträge „enthaelt“ – Summen nur über Einträge ohne „enthaelt“ bilden."""
         rows = sorted(self.devices.values(), key=lambda d: d["gross"], reverse=True)
-        return [
-            {"name": r["name"], "brutto": round(r["gross"], 2), "kwh": round(r["kwh"], 2)}
-            for r in rows
-        ]
+        out = []
+        for r in rows:
+            item = {"name": r["name"], "brutto": round(r["gross"], 2), "kwh": round(r["kwh"], 2)}
+            parent = r.get("parent")
+            if parent and parent in self.devices:
+                item["teil_von"] = self.devices[parent]["name"]
+            if r.get("children"):
+                item["enthaelt"] = [
+                    self.devices[c]["name"] for c in r["children"] if c in self.devices
+                ]
+            out.append(item)
+        return out
 
     def anzeige(self) -> str:
-        """Kurzer Text (Top-Geräte + Nicht erfasst) für Displays."""
+        """Kurzer Text (Top-Geräte + Nicht erfasst) für Displays.
+        Obereinträge mit Unterzählern werden durch ihre Teile ersetzt."""
+        leaves = [r for r in self.device_list() if "enthaelt" not in r]
         lines = [
             f"{r['name']}: {_eur(r['brutto'])}"
-            for r in self.device_list()[:ANZEIGE_MAX]
+            for r in leaves[:ANZEIGE_MAX]
             if r["brutto"] >= 0.005
         ]
         if self.rest_gross >= 0.005:
@@ -109,6 +121,8 @@ def costs_from_report(report: dict[str, Any]) -> PeriodCosts:
             "net": row["cost"]["net"],
             "kwh": row["cost"]["kwh"],
             "projection_gross": dev_proj["gross"] if dev_proj else None,
+            "parent": row.get("parent"),
+            "children": row.get("children") or [],
         }
     return result
 

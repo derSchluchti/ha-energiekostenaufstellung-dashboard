@@ -116,6 +116,27 @@ class EkdOverview extends LitElement {
     this._saveUserDisplay();
   }
 
+  // Unterste Zähler + nicht aufgeteilter Rest von Obereinträgen:
+  // so zählt nichts doppelt (Obereintrag = Summe seiner Teile + Rest).
+  _leaves(r) {
+    const out = [];
+    for (const d of r.devices) {
+      if (!d.children?.length) {
+        out.push({ stat_id: d.stat_id, name: d.name, color: d.color, cost: d.cost, projection: d.projection });
+      } else if (d.remainder) {
+        out.push({
+          stat_id: `${d.stat_id}#rest`,
+          remainderOf: d.stat_id,
+          name: `${d.name} – nicht aufgeteilt`,
+          color: d.color,
+          cost: d.remainder,
+          projection: d.remainder_projection,
+        });
+      }
+    }
+    return out;
+  }
+
   _renderCharts() {
     const r = this._report;
     const s = r.series;
@@ -125,19 +146,20 @@ class EkdOverview extends LitElement {
     const idx = unit === "kwh" ? 2 : disp.gross ? 0 : 1;
     const REST = "#7a7a7a";
     const FIX = "#4a4a4a";
-    const stacks = r.devices.map((d) => ({
-      name: d.name,
-      color: d.color,
-      values: (s.devices[d.stat_id] || []).map((v) => v[idx]),
+    const leaves = this._leaves(r);
+    const stacks = leaves.map((l) => ({
+      name: l.name,
+      color: l.color,
+      values: ((l.remainderOf ? s.remainders?.[l.remainderOf] : s.devices[l.stat_id]) || []).map((v) => v[idx]),
     }));
     stacks.push({ name: "Nicht erfasst", color: REST, values: s.rest.map((v) => v[idx]) });
 
     const val = (c) => (unit === "kwh" ? c.kwh : disp.gross ? c.gross : c.net);
-    const items = r.devices.map((d) => ({ name: d.name, color: d.color, value: val(d.cost) }));
+    const items = leaves.map((l) => ({ name: l.name, color: l.color, value: val(l.cost) }));
     const money = (c) => (disp.gross ? c.gross : c.net);
     const fixed = r.fixed.reduce((a, l) => a + (disp.gross ? l.gross : l.net), 0);
     const donut = [
-      ...r.devices.map((d) => ({ name: d.name, color: d.color, value: money(d.cost) })),
+      ...leaves.map((l) => ({ name: l.name, color: l.color, value: money(l.cost) })),
       { name: "Nicht erfasst", color: REST, value: Math.max(0, money(r.rest.cost)) },
       { name: "Fixkosten", color: FIX, value: fixed },
     ];
@@ -230,6 +252,38 @@ class EkdOverview extends LitElement {
     `;
   }
 
+  _deviceRows(d, byId, ctx) {
+    const { share, disp, grouped, gross, depth } = ctx;
+    const kids = (d.children || []).map((id) => byId.get(id)).filter(Boolean);
+    if (!kids.length) {
+      return this._row({
+        name: d.name, color: d.color, cost: d.cost, projection: d.projection,
+        share: share(d.cost), disp, indent: grouped || depth > 0, cls: depth > 0 ? `child lvl${Math.min(depth, 3)}` : "",
+      });
+    }
+    const key = `dev:${d.stat_id}`;
+    const open = !this._collapsed.has(key);
+    const sortVal = (x) => this._val(x.cost, gross) || 0;
+    kids.sort((a, b) => sortVal(b) - sortVal(a));
+    return html`
+      ${this._row({
+        name: html`<span class="chev">${open ? "▾" : "▸"}</span>${d.name}`,
+        color: d.color, cost: d.cost, projection: d.projection, share: share(d.cost), disp,
+        indent: grouped || depth > 0, cls: `parent${depth > 0 ? ` child lvl${Math.min(depth, 3)}` : ""}`,
+        onClick: () => this._toggleGroup(key),
+      })}
+      ${open
+        ? html`${kids.map((k) => this._deviceRows(k, byId, { ...ctx, depth: depth + 1 }))}
+            ${d.remainder
+              ? this._row({
+                  name: "nicht aufgeteilt", cost: d.remainder, projection: d.remainder_projection,
+                  share: share(d.remainder), disp, indent: true, cls: `child rest lvl${Math.min(depth + 1, 3)}`,
+                })
+              : nothing}`
+        : nothing}
+    `;
+  }
+
   _renderTable() {
     const r = this._report;
     const disp = this._effectiveDisplay;
@@ -238,9 +292,11 @@ class EkdOverview extends LitElement {
     const totalVal = this._val(r.total.cost, gross) || 0;
     const share = (cost) => (totalVal > 0 ? (this._val(cost, gross) || 0) / totalVal : null);
 
-    // Gruppen bilden
+    // Gruppen bilden – nur oberste Ebene; Unterzähler hängen an ihrem Obereintrag
+    const byId = new Map(r.devices.map((d) => [d.stat_id, d]));
     const groups = new Map();
     for (const d of r.devices) {
+      if (d.parent && byId.has(d.parent)) continue;
       const g = d.group || "";
       if (!groups.has(g)) groups.set(g, []);
       groups.get(g).push(d);
@@ -298,17 +354,7 @@ class EkdOverview extends LitElement {
                 : nothing}
               ${this._collapsed.has(g.name)
                 ? nothing
-                : g.devs.map((d) =>
-                    this._row({
-                      name: d.name,
-                      color: d.color,
-                      cost: d.cost,
-                      projection: d.projection,
-                      share: share(d.cost),
-                      disp,
-                      indent: grouped,
-                    })
-                  )}
+                : g.devs.map((d) => this._deviceRows(d, byId, { share, disp, grouped, gross, depth: 0 }))}
             `
           )}
           ${this._row({
@@ -424,6 +470,12 @@ class EkdOverview extends LitElement {
     .chev { display: inline-block; width: 16px; color: var(--secondary-text-color); }
     tr.group { cursor: pointer; background: var(--secondary-background-color); font-weight: 500; }
     tr.rest td.name { font-style: italic; }
+    tr.parent { cursor: pointer; }
+    tr.parent td.name { font-weight: 500; }
+    tr.child.lvl1 td.name { padding-left: 52px; }
+    tr.child.lvl2 td.name { padding-left: 72px; }
+    tr.child.lvl3 td.name { padding-left: 92px; }
+    tr.child td { color: var(--secondary-text-color); }
     tr.subtotal td { font-weight: 500; border-top: 2px solid var(--divider-color); }
     tr.total td { font-weight: 700; border-top: 3px double var(--divider-color); font-size: 15px; }
     tr.section td { color: var(--secondary-text-color); font-size: 12px; text-transform: uppercase; letter-spacing: .04em; padding-top: 18px; }

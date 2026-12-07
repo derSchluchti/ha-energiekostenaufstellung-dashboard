@@ -137,9 +137,17 @@ class DeviceCostSensor(_Base):
         if dev is None:
             return None
         proj = dev["projection_gross"]
-        return {
+        attrs = {
             "statistik_id": self._stat_id,
             "netto": round(dev["net"], 2),
             "kwh": round(dev["kwh"], 3),
             "hochrechnung_brutto": round(proj, 2) if proj is not None else None,
         }
+        parent = dev.get("parent")
+        if parent and parent in costs.devices:
+            attrs["teil_von"] = costs.devices[parent]["name"]
+        if dev.get("children"):
+            attrs["enthaelt"] = [
+                costs.devices[c]["name"] for c in dev["children"] if c in costs.devices
+            ]
+        return attrs

@@ -266,3 +266,126 @@ async def test_cost_sensors(hass: HomeAssistant, freezer):
     proj = hass.states.get("sensor.energiekosten_hochrechnung_monat")
     assert float(proj.state) > float(month.state)
     assert hass.states.get("sensor.energiekosten_hochrechnung_jahr") is not None
+
+
+async def test_sub_meters_not_double_counted(
+    hass: HomeAssistant, setup_integration, hass_ws_client
+):
+    """Obereintrag mit Unterzählern (included_in_stat): nichts doppelt."""
+    await hass.config.async_update(time_zone="Europe/Vienna")
+    manager = await async_get_manager(hass)
+    await manager.async_update(
+        {
+            "energy_sources": [
+                {
+                    "type": "grid",
+                    "flow_from": [
+                        {
+                            "stat_energy_from": "sensor.netz",
+                            "stat_cost": None,
+                            "entity_energy_price": None,
+                            "number_energy_price": None,
+                        }
+                    ],
+                    "flow_to": [],
+                    "cost_adjustment_day": 0.0,
+                }
+            ],
+            "device_consumption": [
+                {"stat_consumption": "sensor.wp", "name": "Wärmepumpe"},
+                {
+                    "stat_consumption": "sensor.wp_heizen",
+                    "name": "Wärmepumpe Heizen",
+                    "included_in_stat": "sensor.wp",
+                },
+                {
+                    "stat_consumption": "sensor.wp_ww",
+                    "name": "Wärmepumpe Warmwasser",
+                    "included_in_stat": "sensor.wp",
+                },
+                {"stat_consumption": "sensor.tv", "name": "TV"},
+            ],
+        }
+    )
+    day = datetime(2026, 11, 1, 23, tzinfo=timezone.utc)
+    # Netz 5 kWh/h; WP 3 (Heizen 2 + WW 0,5 + 0,5 nicht aufgeteilt); TV 1
+    _import(hass, "sensor.netz", day - timedelta(hours=1), 25, 5.0)
+    _import(hass, "sensor.wp", day - timedelta(hours=1), 25, 3.0)
+    _import(hass, "sensor.wp_heizen", day - timedelta(hours=1), 25, 2.0)
+    _import(hass, "sensor.wp_ww", day - timedelta(hours=1), 25, 0.5)
+    _import(hass, "sensor.tv", day - timedelta(hours=1), 25, 1.0)
+    await async_wait_recording_done(hass)
+
+    client = await hass_ws_client(hass)
+    await client.send_json_auto_id(
+        {"type": f"{DOMAIN}/save_settings", "settings": {"tariff": TARIFF}}
+    )
+    assert (await client.receive_json())["success"]
+
+    await client.send_json_auto_id(
+        {
+            "type": f"{DOMAIN}/report",
+            "start": day.isoformat(),
+            "end": (day + timedelta(days=1)).isoformat(),
+            "bucket": "hour",
+        }
+    )
+    msg = await client.receive_json()
+    assert msg["success"], msg
+    r = msg["result"]
+    rows = {d["stat_id"]: d for d in r["devices"]}
+
+    assert rows["sensor.wp"]["parent"] is None
+    assert sorted(rows["sensor.wp"]["children"]) == ["sensor.wp_heizen", "sensor.wp_ww"]
+    assert rows["sensor.wp_heizen"]["parent"] == "sensor.wp"
+    assert rows["sensor.tv"]["parent"] is None and rows["sensor.tv"]["children"] == []
+
+    # Rest „nicht aufgeteilt“ des Obereintrags: 3 - 2 - 0,5 = 0,5 kWh/h
+    assert rows["sensor.wp"]["remainder"]["kwh"] == pytest.approx(24 * 0.5)
+    assert r["series"]["remainders"]["sensor.wp"][3][2] == pytest.approx(0.5)
+
+    # Nicht erfasst: Netz - WP - TV = 1 kWh/h (Unterzähler nicht abgezogen)
+    assert r["rest"]["cost"]["kwh"] == pytest.approx(24 * 1.0)
+
+    # Blätter + nicht aufgeteilt + Rest ergeben genau den Netzbezug
+    leaves = (
+        rows["sensor.wp_heizen"]["cost"]["kwh"]
+        + rows["sensor.wp_ww"]["cost"]["kwh"]
+        + rows["sensor.wp"]["remainder"]["kwh"]
+        + rows["sensor.tv"]["cost"]["kwh"]
+    )
+    assert leaves + r["rest"]["cost"]["kwh"] == pytest.approx(r["total"]["cost"]["kwh"])
+
+
+def test_device_list_marks_sub_meters():
+    from custom_components.energiekostenaufstellung.coordinator import costs_from_report
+
+    def row(sid, name, gross, parent=None, children=()):
+        return {
+            "stat_id": sid, "name": name, "parent": parent, "children": list(children),
+            "cost": {"gross": gross, "net": gross / 1.2, "kwh": gross * 4},
+            "projection": None,
+        }
+
+    zero = {"gross": 0.0, "net": 0.0, "kwh": 0.0}
+    report = {
+        "total": {"cost": {"gross": 5.0, "net": 4.0, "kwh": 20.0}, "projection": None},
+        "rest": {"cost": zero},
+        "fixed": [],
+        "devices": [
+            row("sensor.wp", "Wärmepumpe", 4.0, children=["sensor.h", "sensor.w"]),
+            row("sensor.h", "Wärmepumpe Heizen", 3.0, parent="sensor.wp"),
+            row("sensor.w", "Wärmepumpe Warmwasser", 1.0, parent="sensor.wp"),
+            row("sensor.tv", "TV", 0.5),
+        ],
+    }
+    costs = costs_from_report(report)
+    items = {i["name"]: i for i in costs.device_list()}
+    assert items["Wärmepumpe"]["enthaelt"] == ["Wärmepumpe Heizen", "Wärmepumpe Warmwasser"]
+    assert items["Wärmepumpe Heizen"]["teil_von"] == "Wärmepumpe"
+    assert "teil_von" not in items["TV"] and "enthaelt" not in items["TV"]
+    # Summe über Einträge ohne „enthaelt“ = keine Doppelzählung
+    assert sum(i["brutto"] for i in items.values() if "enthaelt" not in i) == pytest.approx(4.5)
+    # Anzeige listet die Teile, nicht den Obereintrag
+    assert "Wärmepumpe:" not in costs.anzeige()
+    assert "Wärmepumpe Heizen" in costs.anzeige()
